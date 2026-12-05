@@ -10,7 +10,8 @@ use crate::cli::{RecordArgs, Selection, VoiceArgs};
 use crate::config::Settings;
 use crate::record::video::{Crop, VideoSettings};
 use crate::record::{
-    CaptureNode, Container, OutputRegion, ScreenRecording, StopSignal, record_screen, record_voice,
+    CaptureNode, Container, OutputRegion, SaveState, ScreenRecording, StopSignal, record_screen,
+    record_voice,
 };
 use crate::util::paths::timestamped_file;
 
@@ -73,7 +74,7 @@ pub fn run_voice(arguments: VoiceArgs) -> Result<()> {
 
 /// The capture target and the part of it to keep; `None` when the user cancelled the area
 /// selection.
-fn resolve_target(
+pub(super) fn resolve_target(
     capture: &mut impl ScreenCapture,
     selection: Selection,
 ) -> Result<Option<(CaptureTarget, Option<OutputRegion>)>> {
@@ -102,7 +103,7 @@ fn resolve_target(
     })
 }
 
-fn audio_nodes(settings: &Settings) -> Vec<CaptureNode> {
+pub(super) fn audio_nodes(settings: &Settings) -> Vec<CaptureNode> {
     [
         (settings.0.capture_microphone, CaptureNode::Microphone),
         (settings.0.capture_system_audio, CaptureNode::SystemAudio),
@@ -132,11 +133,15 @@ fn destination(
     Ok(path)
 }
 
-fn listen_for_stop() -> Result<StopSignal> {
+pub(super) fn listen_for_requests(save: Option<SaveState>) -> Result<StopSignal> {
     let stop = StopSignal::new()?;
     stop.on_termination()?;
-    stop.serve_stop_requests()?;
+    stop.serve_requests(save)?;
     Ok(stop)
+}
+
+fn listen_for_stop() -> Result<StopSignal> {
+    listen_for_requests(None)
 }
 
 fn finished(capture: Capture, path: &std::path::Path) -> Result<()> {

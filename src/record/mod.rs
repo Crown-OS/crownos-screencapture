@@ -8,6 +8,7 @@ mod encode;
 mod error;
 mod feed;
 mod mux;
+mod replay;
 pub mod video;
 
 use std::path::{Path, PathBuf};
@@ -20,15 +21,16 @@ use ffmpeg_next::{Packet, codec};
 use self::audio::AudioTrack;
 pub use self::audio::CaptureNode;
 use self::clock::RecordingClock;
-pub use self::control::StopSignal;
+pub use self::control::{SaveState, StopSignal};
 use self::encode::{AUDIO_CADENCE, EncoderEvents, Encoding};
 pub use self::error::RecordError;
 use self::feed::FrameFeed;
 pub use self::mux::Container;
 use self::mux::{Muxer, PendingPackets};
+pub use self::replay::ReplayBuffer;
 use self::video::{
-    Crop, KeyframeSchedule, SoftwareBackend, VaapiBackend, VideoBackend, VideoSettings,
-    VulkanBackend,
+    Crop, KeyframeSchedule, NvencBackend, SoftwareBackend, VaapiBackend, VideoBackend,
+    VideoSettings, VulkanBackend,
 };
 use crate::capture::{CaptureError, CaptureTarget, CursorMode, FrameStream, Region, ScreenCapture};
 
@@ -63,10 +65,11 @@ pub struct ScreenRecording {
 /// Which video encoders a recording may try.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum EncoderChoice {
-    /// VA-API, then Vulkan, then software.
+    /// VA-API, then NVENC, then Vulkan, then software.
     #[default]
     Auto,
     Vaapi,
+    Nvenc,
     Vulkan,
     Software,
 }
@@ -74,10 +77,43 @@ pub enum EncoderChoice {
 impl EncoderChoice {
     fn backends(self) -> &'static [&'static dyn VideoBackend] {
         match self {
-            Self::Auto => &[&VaapiBackend, &VulkanBackend, &SoftwareBackend],
+            Self::Auto => &[&VaapiBackend, &NvencBackend, &VulkanBackend, &SoftwareBackend],
             Self::Vaapi => &[&VaapiBackend],
+            Self::Nvenc => &[&NvencBackend],
             Self::Vulkan => &[&VulkanBackend],
             Self::Software => &[&SoftwareBackend],
+        }
+    }
+}
+
+/// Where a running recording's packets go: straight into a file, or into a replay buffer that
+/// keeps only the last few minutes.
+pub enum RecordingOutput {
+    File(Muxer),
+    Replay(ReplayBuffer),
+}
+
+impl RecordingOutput {
+    fn finish(self) -> Result<(), RecordError> {
+        match self {
+            Self::File(muxer) => muxer.finish(),
+            Self::Replay(_) => Ok(()),
+        }
+    }
+}
+
+impl PacketSink for RecordingOutput {
+    fn video(&mut self, packet: Packet) -> Result<(), RecordError> {
+        match self {
+            Self::File(muxer) => muxer.video(packet),
+            Self::Replay(buffer) => buffer.video(packet),
+        }
+    }
+
+    fn audio(&mut self, packet: Packet) -> Result<(), RecordError> {
+        match self {
+            Self::File(muxer) => muxer.audio(packet),
+            Self::Replay(buffer) => buffer.audio(packet),
         }
     }
 }
@@ -103,10 +139,34 @@ pub fn record_screen(
     stop: &StopSignal,
     started: &mut dyn FnMut(),
 ) -> Result<(), RecordError> {
+    record(capture, recording, stop, None, None, started)
+}
+
+/// Records into a replay buffer keeping the last `window` until `stop` is raised, answering
+/// `save` requests along the way.
+pub fn record_replay(
+    capture: &mut impl ScreenCapture,
+    recording: &ScreenRecording,
+    window: Duration,
+    stop: &StopSignal,
+    save: &SaveState,
+    started: &mut dyn FnMut(),
+) -> Result<(), RecordError> {
+    record(capture, recording, stop, Some(window), Some(save), started)
+}
+
+fn record(
+    capture: &mut impl ScreenCapture,
+    recording: &ScreenRecording,
+    stop: &StopSignal,
+    replay_window: Option<Duration>,
+    save: Option<&SaveState>,
+    started: &mut dyn FnMut(),
+) -> Result<(), RecordError> {
     ffmpeg_next::init()?;
     let mut last_failure = None;
     for &backend in recording.encoder.backends() {
-        match record_with(capture, backend, recording, stop, started)? {
+        match record_with(capture, backend, recording, stop, replay_window, save, started)? {
             Attempt::Recorded => return Ok(()),
             Attempt::Unsupported(error) => {
                 tracing::warn!("{} encoding unavailable: {error}", backend.name());
@@ -122,6 +182,8 @@ fn record_with(
     backend: &dyn VideoBackend,
     recording: &ScreenRecording,
     stop: &StopSignal,
+    replay_window: Option<Duration>,
+    save: Option<&SaveState>,
     started: &mut dyn FnMut(),
 ) -> Result<Attempt, RecordError> {
     let mut stream = match capture.stream(
@@ -172,21 +234,26 @@ fn record_with(
     let audio = (!recording.audio.is_empty())
         .then(|| AudioTrack::start(&recording.audio))
         .transpose()?;
-    let mut muxer = Muxer::create(
-        &recording.path,
-        recording.container,
-        Some(encoder.as_ref() as &dyn EncodedStream),
-        audio
-            .as_ref()
-            .map(|track| track.encoder() as &dyn EncodedStream),
-    )?;
-    pending.replay(&mut muxer)?;
+    let mut output = match replay_window {
+        Some(window) => RecordingOutput::Replay(ReplayBuffer::new(window)),
+        None => RecordingOutput::File(Muxer::create(
+            &recording.path,
+            recording.container,
+            Some(encoder.as_ref() as &dyn EncodedStream),
+            audio
+                .as_ref()
+                .map(|track| track.encoder() as &dyn EncodedStream),
+        )?),
+    };
+    pending.replay(&mut output)?;
     started();
     let encoding = Encoding {
         encoder,
         audio,
-        muxer,
+        output,
+        container: recording.container,
         clock,
+        save: save.cloned(),
     };
     let events = EncoderEvents::new()?;
     let (jobs, queued) = mpsc::sync_channel(stream.capacity());

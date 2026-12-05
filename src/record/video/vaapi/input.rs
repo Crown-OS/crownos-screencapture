@@ -2,7 +2,7 @@ use ffmpeg_next::ffi::{AV_HWFRAME_MAP_DIRECT, AV_HWFRAME_MAP_READ, AVPixelFormat
 use ffmpeg_next::{frame, picture};
 
 use super::super::Crop;
-use super::super::dmabuf::map_frame;
+use super::super::dmabuf::{map_frame, software_format};
 use super::super::filter::FilterChain;
 use super::super::hardware::HardwareContext;
 use super::super::slots::SlotCache;
@@ -95,11 +95,3 @@ impl VaapiInput {
     }
 }
 
-fn software_format(format: PixelFormat) -> AVPixelFormat {
-    match format {
-        PixelFormat::Bgrx => AVPixelFormat::AV_PIX_FMT_BGR0,
-        PixelFormat::Bgra => AVPixelFormat::AV_PIX_FMT_BGRA,
-        PixelFormat::Rgbx => AVPixelFormat::AV_PIX_FMT_RGB0,
-        PixelFormat::Rgba => AVPixelFormat::AV_PIX_FMT_RGBA,
-    }
-}

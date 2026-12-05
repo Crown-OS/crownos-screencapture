@@ -1,8 +1,12 @@
+use std::collections::VecDeque;
+use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
+use crownos_ipc::RemoteError;
 use crownos_ipc::{ServiceBuilder, blocking};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
@@ -44,15 +48,19 @@ impl StopSignal {
         Ok(())
     }
 
-    /// Serves `crownos-screenshot stop` for as long as the recording runs.
-    pub fn serve_stop_requests(&self) -> Result<(), RecordError> {
+    /// Serves `crownos-screenshot stop`, and `save` when the recording is a replay, for as long
+    /// as the recording runs.
+    pub fn serve_requests(&self, save: Option<SaveState>) -> Result<(), RecordError> {
         if protocol::Client::connect().is_ok() {
             return Err(RecordError::AlreadyRecording);
         }
         let mut server = ServiceBuilder::new(protocol::SERVICE).build()?;
-        let mut handler = StopHandler(self.clone());
+        let mut handler = RecordHandler {
+            stop: self.clone(),
+            save,
+        };
         thread::spawn(move || {
-            let stop = handler.0.clone();
+            let stop = handler.stop.clone();
             let served = blocking::serve(&mut server, |server, peer, message| {
                 protocol::dispatch(&mut handler, server, peer, message)?;
                 Ok(!stop.is_raised())
@@ -71,11 +79,64 @@ impl AsFd for StopSignal {
     }
 }
 
-struct StopHandler(StopSignal);
+struct RecordHandler {
+    stop: StopSignal,
+    save: Option<SaveState>,
+}
 
-impl Handler for StopHandler {
+impl Handler for RecordHandler {
     fn stop(&mut self) {
-        self.0.raise();
+        self.stop.raise();
+    }
+
+    fn save(&mut self, path: String) -> Result<String, RemoteError> {
+        self.save
+            .clone()
+            .ok_or_else(|| RemoteError::handler("a plain recording has no replay buffer"))?
+            .request(path)
+    }
+}
+
+/// The encode thread's queue of replay save requests: the IPC handler hands a path over and
+/// waits for the written file's path back, and the queue's descriptor wakes the encode thread.
+/// One queued save: the path to write and the channel its answer travels back on.
+type SaveRequest = (String, mpsc::Sender<Result<String, String>>);
+
+#[derive(Debug, Clone)]
+pub struct SaveState {
+    requests: Arc<Mutex<VecDeque<SaveRequest>>>,
+    wakeup: Arc<Wakeup>,
+}
+
+impl SaveState {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            requests: Arc::default(),
+            wakeup: Arc::new(Wakeup::new()?),
+        })
+    }
+
+    /// Asks the encode thread to save the replay buffer to `path`, returning the written path.
+    fn request(&self, path: String) -> Result<String, RemoteError> {
+        let (reply, replied) = mpsc::channel();
+        self.requests
+            .lock()
+            .expect("save queue")
+            .push_back((path, reply));
+        self.wakeup.wake();
+        replied
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| RemoteError::handler("the recorder did not answer"))?
+            .map_err(RemoteError::handler)
+    }
+
+    /// Every queued request, oldest first; the encode thread calls this between jobs.
+    pub fn take(&self) -> Vec<SaveRequest> {
+        self.requests
+            .lock()
+            .expect("save queue")
+            .drain(..)
+            .collect()
     }
 }
 

@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use ffmpeg_next::picture;
 
-use super::RecordError;
 use super::audio::AudioTrack;
 use super::clock::RecordingClock;
-use super::mux::Muxer;
+use super::mux::Container;
 use super::video::VideoEncoder;
+use super::{EncodedStream, RecordError, RecordingOutput, SaveState};
 use crate::capture::CapturedFrame;
 use crate::util::wakeup::Wakeup;
 
@@ -70,8 +70,10 @@ impl AsFd for EncoderEvents {
 pub struct Encoding {
     pub encoder: Box<dyn VideoEncoder>,
     pub audio: Option<AudioTrack>,
-    pub muxer: Muxer,
+    pub output: RecordingOutput,
+    pub container: Container,
     pub clock: RecordingClock,
+    pub save: Option<SaveState>,
 }
 
 impl Encoding {
@@ -95,9 +97,9 @@ impl Encoding {
         events: &EncoderEvents,
     ) -> Result<(), RecordError> {
         loop {
-            let job = match self.audio {
-                Some(_) => jobs.recv_timeout(AUDIO_CADENCE),
-                None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            let job = match self.audio.is_some() || self.save.is_some() {
+                true => jobs.recv_timeout(AUDIO_CADENCE),
+                false => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match job {
                 Ok(job) => {
@@ -108,24 +110,47 @@ impl Encoding {
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
             if let Some(track) = &mut self.audio {
-                track.pump(self.clock.elapsed(), &mut self.muxer)?;
+                track.pump(self.clock.elapsed(), &mut self.output)?;
             }
+            self.handle_saves();
+        }
+    }
+
+    /// Answers every queued save request; only a replay recording has a buffer to write.
+    fn handle_saves(&mut self) {
+        let Some(save) = &self.save else { return };
+        for (path, reply) in save.take() {
+            let result = match &mut self.output {
+                RecordingOutput::Replay(buffer) => buffer
+                    .save_to(
+                        std::path::Path::new(&path),
+                        self.container,
+                        self.encoder.as_ref() as &dyn EncodedStream,
+                        self.audio
+                            .as_ref()
+                            .map(|track| track.encoder() as &dyn EncodedStream),
+                    )
+                    .map(|()| path)
+                    .map_err(|error| error.to_string()),
+                RecordingOutput::File(_) => Err("a plain recording has no replay buffer".into()),
+            };
+            let _ = reply.send(result);
         }
     }
 
     /// Encodes `job` and drops its frame, releasing the slot.
     fn encode(&mut self, job: EncodeJob) -> Result<(), RecordError> {
         self.encoder
-            .encode(&job.frame, job.timestamp, job.picture, &mut self.muxer)
+            .encode(&job.frame, job.timestamp, job.picture, &mut self.output)
     }
 
     fn finish(mut self) -> Result<(), RecordError> {
-        let video = self.encoder.finish(&mut self.muxer);
+        let video = self.encoder.finish(&mut self.output);
         let audio = self
             .audio
             .as_mut()
-            .map_or(Ok(()), |track| track.finish(&mut self.muxer));
-        let trailer = self.muxer.finish();
+            .map_or(Ok(()), |track| track.finish(&mut self.output));
+        let trailer = self.output.finish();
         video.and(audio).and(trailer)
     }
 }
