@@ -6,7 +6,8 @@ use crownos_config::schema::VideoCodec;
 use ffmpeg_next::ffi::AVHWDeviceType;
 use ffmpeg_next::{Dictionary, encoder, format, frame, picture};
 
-use self::import::{VulkanInput, vulkan_device};
+pub(crate) use self::import::vulkan_device;
+use self::import::VulkanInput;
 use super::hardware::HardwareContext;
 use super::{Crop, VideoBackend, VideoEncoder, VideoSettings, drain, flush, open_encoder};
 use crate::capture::{BufferKind, CapturedFrame, FramePixels, PixelFormat, PixelRect};

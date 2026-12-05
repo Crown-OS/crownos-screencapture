@@ -1,11 +1,8 @@
-use std::sync::Once;
-
 use ffmpeg_next::ffi::{AV_HWFRAME_MAP_READ, AVHWDeviceType, AVPixelFormat};
 use ffmpeg_next::{frame, picture};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::super::Crop;
-use super::super::dmabuf::map_frame;
+use super::super::dmabuf::{map_frame, wait_for_writer};
 use super::super::filter::FilterChain;
 use super::super::hardware::HardwareContext;
 use super::super::slots::SlotCache;
@@ -14,19 +11,13 @@ use crate::capture::{CapturedFrame, DmabufFrame, PixelFormat, PixelRect};
 use crate::record::RecordError;
 
 const MAP_FLAGS: i32 = AV_HWFRAME_MAP_READ as i32;
-const WRITER_TIMEOUT: Timespec = Timespec {
-    tv_sec: 0,
-    tv_nsec: 100_000_000,
-};
-static WRITER_TIMED_OUT: Once = Once::new();
 
 /// The Vulkan device on the GPU behind `drm`, or the default one when it cannot be derived.
-pub(super) fn vulkan_device(drm: &HardwareContext) -> Result<HardwareContext, RecordError> {
+pub(crate) fn vulkan_device(drm: &HardwareContext) -> Result<HardwareContext, RecordError> {
     drm.derive(AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN)
         .or_else(|error| {
             tracing::warn!(
-                "cannot derive Vulkan from the capture's render node ({error}); \
-                 falling back to the default Vulkan device"
+                "cannot derive Vulkan from the capture's render node ({error});                  falling back to the default Vulkan device"
             );
             HardwareContext::device(AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN, None)
         })
@@ -130,25 +121,6 @@ fn red_first_format(format: PixelFormat) -> Option<AVPixelFormat> {
     }
 }
 
-/// Waits until the compositor has finished rendering into `dmabuf`, for at most
-/// [`WRITER_TIMEOUT`]. FFmpeg only waits on the buffer's implicit fence when it maps it, and each
-/// mapping serves many frames.
-fn wait_for_writer(dmabuf: &DmabufFrame) -> Result<(), RecordError> {
-    let mut fds = [PollFd::new(&dmabuf.fd, PollFlags::IN)];
-    loop {
-        match poll(&mut fds, Some(&WRITER_TIMEOUT)) {
-            Ok(0) => {
-                WRITER_TIMED_OUT.call_once(|| {
-                    tracing::warn!("the compositor's rendering is still pending; encoding anyway");
-                });
-                return Ok(());
-            }
-            Ok(_) => return Ok(()),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(error) => return Err(std::io::Error::from(error).into()),
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

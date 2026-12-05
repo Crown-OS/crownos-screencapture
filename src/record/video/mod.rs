@@ -8,6 +8,7 @@ mod dmabuf;
 mod filter;
 mod hardware;
 mod keyframes;
+mod nvenc;
 mod rate;
 mod slots;
 mod software;
@@ -21,6 +22,7 @@ use ffmpeg_next::util::color;
 use ffmpeg_next::{Dictionary, Packet, Rational, codec, encoder, format, picture};
 
 pub use self::keyframes::KeyframeSchedule;
+pub use self::nvenc::NvencBackend;
 pub use self::software::SoftwareBackend;
 pub use self::vaapi::VaapiBackend;
 pub use self::vulkan::VulkanBackend;

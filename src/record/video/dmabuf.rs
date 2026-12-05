@@ -1,12 +1,14 @@
 use std::ffi::c_void;
 use std::os::fd::{AsFd, AsRawFd};
+use std::sync::Once;
 
 use ffmpeg_next::ffi::{AVDRMFrameDescriptor, AVPixelFormat, av_buffer_create, av_hwframe_map};
 use ffmpeg_next::frame;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{SeekFrom, seek};
 
 use super::hardware::HardwareContext;
-use crate::capture::{DmabufFrame, PixelRect};
+use crate::capture::{DmabufFrame, PixelFormat, PixelRect};
 use crate::record::RecordError;
 use crate::record::error::check;
 
@@ -101,4 +103,40 @@ fn drm_descriptor(frame: &DmabufFrame) -> Result<AVDRMFrameDescriptor, RecordErr
         layer.nb_planes += 1;
     }
     Ok(descriptor)
+}
+
+const WRITER_TIMEOUT: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 100_000_000,
+};
+static WRITER_TIMED_OUT: Once = Once::new();
+
+/// Waits until the compositor has finished rendering into `dmabuf`, for at most
+/// [`WRITER_TIMEOUT`]. FFmpeg only waits on the buffer's implicit fence when it maps it, and each
+/// mapping serves many frames.
+pub fn wait_for_writer(dmabuf: &DmabufFrame) -> Result<(), RecordError> {
+    let mut fds = [PollFd::new(&dmabuf.fd, PollFlags::IN)];
+    loop {
+        match poll(&mut fds, Some(&WRITER_TIMEOUT)) {
+            Ok(0) => {
+                WRITER_TIMED_OUT.call_once(|| {
+                    tracing::warn!("the compositor's rendering is still pending; encoding anyway");
+                });
+                return Ok(());
+            }
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+    }
+}
+
+/// The FFmpeg software layout of a packed 32-bit capture `format`.
+pub fn software_format(format: PixelFormat) -> AVPixelFormat {
+    match format {
+        PixelFormat::Bgrx => AVPixelFormat::AV_PIX_FMT_BGR0,
+        PixelFormat::Bgra => AVPixelFormat::AV_PIX_FMT_BGRA,
+        PixelFormat::Rgbx => AVPixelFormat::AV_PIX_FMT_RGB0,
+        PixelFormat::Rgba => AVPixelFormat::AV_PIX_FMT_RGBA,
+    }
 }
