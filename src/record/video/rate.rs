@@ -48,6 +48,12 @@ const VULKAN_AV1: ConstantQuality = ConstantQuality {
     steps: [150, 124, 100, 76],
 };
 
+const NVENC_QP: ConstantQuality = ConstantQuality {
+    rate_mode: Some(("rc", "constqp")),
+    quantizer: "qp",
+    steps: [32, 27, 23, 19],
+};
+
 const X264: ConstantQuality = ConstantQuality {
     rate_mode: None,
     quantizer: "crf",
@@ -72,6 +78,7 @@ fn constant_quality(encoder: &str) -> Option<&'static ConstantQuality> {
         "av1_vaapi" => Some(&VAAPI_AV1),
         "h264_vulkan" | "hevc_vulkan" => Some(&VULKAN_QP),
         "av1_vulkan" => Some(&VULKAN_AV1),
+        "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => Some(&NVENC_QP),
         "libx264" => Some(&X264),
         "libx265" => Some(&X265),
         "libsvtav1" => Some(&SVT_AV1),
@@ -97,13 +104,16 @@ pub(crate) fn add_constant_quality(
 mod tests {
     use super::*;
 
-    const ENCODERS: [&str; 9] = [
+    const ENCODERS: [&str; 12] = [
         "h264_vaapi",
         "hevc_vaapi",
         "av1_vaapi",
         "h264_vulkan",
         "hevc_vulkan",
         "av1_vulkan",
+        "h264_nvenc",
+        "hevc_nvenc",
+        "av1_nvenc",
         "libx264",
         "libx265",
         "libsvtav1",
@@ -133,6 +143,9 @@ mod tests {
             ("h264_vulkan", Some("cqp"), "qp", "23"),
             ("hevc_vulkan", Some("cqp"), "qp", "23"),
             ("av1_vulkan", Some("cqp"), "qp", "100"),
+            ("h264_nvenc", Some("constqp"), "qp", "23"),
+            ("hevc_nvenc", Some("constqp"), "qp", "23"),
+            ("av1_nvenc", Some("constqp"), "qp", "23"),
             ("libx264", None, "crf", "19"),
             ("libx265", None, "crf", "22"),
             ("libsvtav1", None, "crf", "30"),
@@ -141,7 +154,12 @@ mod tests {
             let options = options_for(encoder);
             assert!(options.is_ok(), "{encoder}");
             if let Ok(options) = options {
-                assert_eq!(options.get("rc_mode"), rate_mode, "{encoder}");
+                let key = if encoder.contains("nvenc") {
+                    "rc"
+                } else {
+                    "rc_mode"
+                };
+                assert_eq!(options.get(key), rate_mode, "{encoder}");
                 assert_eq!(options.get(quantizer), Some(value), "{encoder}");
             }
         }

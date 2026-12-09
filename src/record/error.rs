@@ -20,6 +20,8 @@ pub enum RecordError {
     Resized(&'static str),
     #[error("the encode thread panicked")]
     EncodeThreadPanicked,
+    #[error("the replay buffer holds no keyframe yet")]
+    EmptyReplay,
     #[error("a recording is already running")]
     AlreadyRecording,
     #[error("recorder service: {0}")]
