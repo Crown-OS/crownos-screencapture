@@ -1,9 +1,10 @@
 //! Instant replay: the last few minutes of a recording kept in memory, written to a file on
-//! demand. Encoded packets are buffered instead of frames, so an hour of replay costs what an
-//! hour of the recording itself costs on disk.
+//! demand. Encoded packets are buffered instead of frames, so a minute of replay costs what a
+//! minute of the recording costs on disk, up to [`MEMORY_LIMIT`].
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Once;
 use std::time::Duration;
 
 use ffmpeg_next::Packet;
@@ -11,6 +12,11 @@ use ffmpeg_next::Packet;
 use super::clock::RecordingClock;
 use super::mux::Muxer;
 use super::{Container, EncodedStream, PacketSink, RecordError};
+
+/// The most memory the buffered packets may use. Past it, the oldest keyframe groups go even
+/// when they are still inside the window, so a high bit rate cannot exhaust memory.
+const MEMORY_LIMIT: usize = 1 << 30;
+static MEMORY_LIMIT_REACHED: Once = Once::new();
 
 /// An encoded packet kept for a possible replay, with the facts the buffer trims by.
 struct Stored {
@@ -24,16 +30,24 @@ struct Stored {
 /// The tail of a running recording, trimmed at keyframes so a saved file always starts on one.
 pub struct ReplayBuffer {
     window: i64,
+    memory_limit: usize,
     packets: VecDeque<Stored>,
+    bytes: usize,
 }
 
 impl ReplayBuffer {
     /// A buffer keeping the last `window` of video; audio older than the kept video is dropped
     /// when the replay is saved.
     pub fn new(window: Duration) -> Self {
+        Self::with_memory_limit(window, MEMORY_LIMIT)
+    }
+
+    fn with_memory_limit(window: Duration, memory_limit: usize) -> Self {
         Self {
-            window: window.as_micros() as i64,
+            window: i64::try_from(window.as_micros()).unwrap_or(i64::MAX),
+            memory_limit,
             packets: VecDeque::new(),
+            bytes: 0,
         }
     }
 
@@ -49,11 +63,12 @@ impl ReplayBuffer {
             .packets
             .iter()
             .position(|stored| stored.video && stored.keyframe)
-            .ok_or(RecordError::NoEncoder("replay without a keyframe"))?;
+            .ok_or(RecordError::EmptyReplay)?;
         let origin = self.packets[start].pts;
         let audio_origin = audio.map(|audio| {
             let base = audio.context().time_base();
-            origin * i64::from(base.denominator()) / i64::from(base.numerator())
+            origin * i64::from(base.denominator())
+                / i64::from(base.numerator())
                 / i64::from(RecordingClock::MICROSECONDS)
         });
         let mut muxer = Muxer::create(path, container, Some(video), audio)?;
@@ -82,6 +97,7 @@ impl ReplayBuffer {
     fn push(&mut self, video: bool, packet: Packet) {
         let keyframe = video && packet.is_key();
         let pts = packet.pts().unwrap_or(0);
+        self.bytes += packet.size();
         self.packets.push_back(Stored {
             packet,
             video,
@@ -93,24 +109,35 @@ impl ReplayBuffer {
         }
     }
 
-    /// Drops everything before the oldest keyframe still inside the window ending at `latest`.
+    /// Drops whole keyframe groups from the front while the next group still starts outside the
+    /// window ending at `latest`, or while the buffer is over its memory limit. The newest group
+    /// always stays.
     fn trim(&mut self, latest: i64) {
-        let cutoff = latest - self.window;
-        while let Some(boundary) = self
-            .packets
+        let cutoff = latest.saturating_sub(self.window);
+        while let Some(next_group) = self.second_keyframe() {
+            let outside_window = self.packets[next_group].pts <= cutoff;
+            let over_limit = self.bytes > self.memory_limit;
+            if !outside_window && !over_limit {
+                break;
+            }
+            if over_limit && !outside_window {
+                MEMORY_LIMIT_REACHED.call_once(|| {
+                    tracing::warn!("the replay buffer is full; it keeps less than its window");
+                });
+            }
+            for stored in self.packets.drain(..next_group) {
+                self.bytes -= stored.packet.size();
+            }
+        }
+    }
+
+    fn second_keyframe(&self) -> Option<usize> {
+        self.packets
             .iter()
             .enumerate()
             .filter(|(_, stored)| stored.video && stored.keyframe)
             .nth(1)
             .map(|(index, _)| index)
-        {
-            if self.packets[boundary].pts > cutoff {
-                break;
-            }
-            for _ in 0..boundary {
-                self.packets.pop_front();
-            }
-        }
     }
 }
 
@@ -133,7 +160,7 @@ mod tests {
     use super::*;
 
     fn video(pts: i64, keyframe: bool) -> Packet {
-        let mut packet = Packet::empty();
+        let mut packet = Packet::new(1000);
         packet.set_pts(Some(pts));
         packet.set_dts(Some(pts));
         if keyframe {
@@ -172,7 +199,10 @@ mod tests {
         }
         // Keyframes at 0, 2, ..., 18 seconds; the window reaching back from 18 starts at 13,
         // inside the group that opened at 12, so that group and everything after it stays.
-        assert_eq!(keyframes(&buffer), vec![12_000_000, 14_000_000, 16_000_000, 18_000_000]);
+        assert_eq!(
+            keyframes(&buffer),
+            vec![12_000_000, 14_000_000, 16_000_000, 18_000_000]
+        );
         assert_eq!(len(&buffer), 8);
     }
 
@@ -196,5 +226,72 @@ mod tests {
         // seconds fall away, the audio packet with the first of them.
         assert_eq!(len(&buffer), 8);
         assert!(buffer.packets.front().is_some_and(|stored| stored.keyframe));
+    }
+
+    #[test]
+    fn the_memory_limit_drops_groups_inside_the_window() {
+        let mut buffer = ReplayBuffer::with_memory_limit(Duration::from_secs(60), 3500);
+        for frame in 0..10 {
+            buffer.push(true, video(frame * 1_000_000, frame % 2 == 0));
+        }
+        // Each packet holds 1000 bytes, so only the newest groups that fit stay.
+        assert_eq!(keyframes(&buffer), vec![6_000_000, 8_000_000]);
+        assert_eq!(buffer.bytes, 4000);
+    }
+
+    #[test]
+    fn a_saved_replay_starts_on_a_keyframe_and_keeps_the_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use crownos_config::schema::{RecordingQuality, VideoCodec};
+
+        use crate::capture::{CapturedFrame, FramePixels, PixelFormat, ShmFrame};
+        use crate::record::video::{
+            Crop, KeyframeSchedule, SoftwareBackend, VideoBackend, VideoSettings,
+        };
+
+        ffmpeg_next::init()?;
+        let frame = CapturedFrame {
+            pixels: FramePixels::Memory(Arc::new(ShmFrame::allocate(64, 64, PixelFormat::Bgrx)?)),
+            slot: 0,
+            generation: 0,
+            presented_at: Duration::ZERO,
+            damage: Vec::new(),
+        };
+        let settings = VideoSettings {
+            codec: VideoCodec::H264,
+            quality: RecordingQuality::Low,
+            frames_per_second: 10,
+            crop: Crop::Full,
+        };
+        let Ok(mut encoder) = SoftwareBackend.open(&frame, None, &settings) else {
+            eprintln!("no software H.264 encoder; skipped");
+            return Ok(());
+        };
+        let mut buffer = ReplayBuffer::new(Duration::from_secs(3));
+        let mut keyframes = KeyframeSchedule::new(2_000_000);
+        for index in 0..80 {
+            let timestamp = index * 100_000;
+            encoder.encode(
+                &frame,
+                timestamp,
+                keyframes.picture_at(timestamp),
+                &mut buffer,
+            )?;
+        }
+        encoder.finish(&mut buffer)?;
+        let path = std::env::temp_dir().join(format!("crownos-replay-{}.mkv", std::process::id()));
+        buffer.save_to(&path, Container::Matroska, encoder.as_ref(), None)?;
+
+        let mut input = ffmpeg_next::format::input(&path)?;
+        let packets: Vec<_> = input.packets().map(|(_, packet)| packet).collect();
+        std::fs::remove_file(&path)?;
+        assert!(packets.first().is_some_and(Packet::is_key));
+        // Keyframes come every 2 s; the window reaching back from the last one at 6 s starts
+        // at 3 s, inside the group that opened at 2 s, so 6 s of the 8 s recording stay.
+        assert_eq!(packets.len(), 60);
+        assert_eq!(packets[0].pts(), Some(0));
+        Ok(())
     }
 }
