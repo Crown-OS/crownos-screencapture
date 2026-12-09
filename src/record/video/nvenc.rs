@@ -105,12 +105,7 @@ impl VideoEncoder for NvencEncoder {
             return Err(RecordError::WrongBuffer);
         };
         if !self.input.accepts(dmabuf) {
-            self.input = NvencInput::new(
-                &self.drm_device,
-                &self.vulkan_device,
-                dmabuf,
-                self.crop,
-            )?;
+            self.input = NvencInput::new(&self.drm_device, &self.vulkan_device, dmabuf, self.crop)?;
         }
         self.input.push(frame, dmabuf, timestamp, picture)?;
         while self.input.filters.pull(&mut self.converted)? {

@@ -94,4 +94,3 @@ impl VaapiInput {
         pushed
     }
 }
-

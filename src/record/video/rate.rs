@@ -154,8 +154,12 @@ mod tests {
             let options = options_for(encoder);
             assert!(options.is_ok(), "{encoder}");
             if let Ok(options) = options {
-                let key = if encoder.contains("nvenc") { "rc" } else { "rc_mode" };
-            assert_eq!(options.get(key), rate_mode, "{encoder}");
+                let key = if encoder.contains("nvenc") {
+                    "rc"
+                } else {
+                    "rc_mode"
+                };
+                assert_eq!(options.get(key), rate_mode, "{encoder}");
                 assert_eq!(options.get(quantizer), Some(value), "{encoder}");
             }
         }

@@ -77,7 +77,12 @@ pub enum EncoderChoice {
 impl EncoderChoice {
     fn backends(self) -> &'static [&'static dyn VideoBackend] {
         match self {
-            Self::Auto => &[&VaapiBackend, &NvencBackend, &VulkanBackend, &SoftwareBackend],
+            Self::Auto => &[
+                &VaapiBackend,
+                &NvencBackend,
+                &VulkanBackend,
+                &SoftwareBackend,
+            ],
             Self::Vaapi => &[&VaapiBackend],
             Self::Nvenc => &[&NvencBackend],
             Self::Vulkan => &[&VulkanBackend],
@@ -166,7 +171,15 @@ fn record(
     ffmpeg_next::init()?;
     let mut last_failure = None;
     for &backend in recording.encoder.backends() {
-        match record_with(capture, backend, recording, stop, replay_window, save, started)? {
+        match record_with(
+            capture,
+            backend,
+            recording,
+            stop,
+            replay_window,
+            save,
+            started,
+        )? {
             Attempt::Recorded => return Ok(()),
             Attempt::Unsupported(error) => {
                 tracing::warn!("{} encoding unavailable: {error}", backend.name());
