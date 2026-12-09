@@ -17,7 +17,8 @@ pub(crate) fn vulkan_device(drm: &HardwareContext) -> Result<HardwareContext, Re
     drm.derive(AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN)
         .or_else(|error| {
             tracing::warn!(
-                "cannot derive Vulkan from the capture's render node ({error});                  falling back to the default Vulkan device"
+                "cannot derive Vulkan from the capture's render node ({error}); \
+                 falling back to the default Vulkan device"
             );
             HardwareContext::device(AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN, None)
         })
@@ -120,7 +121,6 @@ fn red_first_format(format: PixelFormat) -> Option<AVPixelFormat> {
         PixelFormat::Bgrx | PixelFormat::Bgra => None,
     }
 }
-
 
 #[cfg(test)]
 mod tests {
