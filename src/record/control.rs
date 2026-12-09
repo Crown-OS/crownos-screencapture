@@ -1,18 +1,19 @@
 use std::collections::VecDeque;
-use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use crownos_ipc::RemoteError;
-use crownos_ipc::{ServiceBuilder, blocking};
+use crownos_ipc::{RemoteError, ServiceBuilder, blocking};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 use super::RecordError;
 use crate::protocol::protocol::{self, Handler};
 use crate::util::wakeup::Wakeup;
+
+/// How long `crownos-screenshot save` waits for the replay buffer to be written.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Set once anything asks the recording to finish; its descriptor turns readable at the same
 /// time, so a recorder can sleep in `poll` until then.
@@ -97,46 +98,34 @@ impl Handler for RecordHandler {
     }
 }
 
-/// The encode thread's queue of replay save requests: the IPC handler hands a path over and
-/// waits for the written file's path back, and the queue's descriptor wakes the encode thread.
-/// One queued save: the path to write and the channel its answer travels back on.
+/// One queued save: the path to write and the channel that takes the answer back.
 type SaveRequest = (String, mpsc::Sender<Result<String, String>>);
 
-#[derive(Debug, Clone)]
+/// The queue of replay save requests. The IPC handler puts a path in and waits for the path of
+/// the written file. The encode thread empties the queue between jobs.
+#[derive(Debug, Clone, Default)]
 pub struct SaveState {
     requests: Arc<Mutex<VecDeque<SaveRequest>>>,
-    wakeup: Arc<Wakeup>,
 }
 
 impl SaveState {
-    pub fn new() -> io::Result<Self> {
-        Ok(Self {
-            requests: Arc::default(),
-            wakeup: Arc::new(Wakeup::new()?),
-        })
-    }
-
     /// Asks the encode thread to save the replay buffer to `path`, returning the written path.
     fn request(&self, path: String) -> Result<String, RemoteError> {
         let (reply, replied) = mpsc::channel();
-        self.requests
-            .lock()
-            .expect("save queue")
-            .push_back((path, reply));
-        self.wakeup.wake();
+        self.queue().push_back((path, reply));
         replied
-            .recv_timeout(Duration::from_secs(60))
+            .recv_timeout(SAVE_TIMEOUT)
             .map_err(|_| RemoteError::handler("the recorder did not answer"))?
             .map_err(RemoteError::handler)
     }
 
-    /// Every queued request, oldest first; the encode thread calls this between jobs.
+    /// Every queued request, oldest first.
     pub fn take(&self) -> Vec<SaveRequest> {
-        self.requests
-            .lock()
-            .expect("save queue")
-            .drain(..)
-            .collect()
+        self.queue().drain(..).collect()
+    }
+
+    fn queue(&self) -> MutexGuard<'_, VecDeque<SaveRequest>> {
+        self.requests.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

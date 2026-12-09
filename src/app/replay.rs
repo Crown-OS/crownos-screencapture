@@ -43,17 +43,12 @@ pub fn run(arguments: ReplayArgs) -> Result<()> {
         // A replay writes only when asked, and chooses its path then.
         path: std::path::PathBuf::new(),
     };
-    let save = SaveState::new()?;
+    let save = SaveState::default();
     let stop = listen_for_requests(Some(save.clone()))?;
     let mut notice = RecordingNotice::new(stop.clone());
-    record_replay(
-        &mut capture,
-        &recording,
-        window,
-        &stop,
-        &save,
-        &mut || notice.show("Recording replay"),
-    )?;
+    record_replay(&mut capture, &recording, window, &stop, &save, &mut || {
+        notice.show("Recording replay")
+    })?;
     notice.dismiss();
     Ok(())
 }
