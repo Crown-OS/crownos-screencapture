@@ -100,7 +100,7 @@ pub struct ReplayArgs {
     pub record: RecordArgs,
     /// How many minutes of screen the replay buffer keeps.
     #[arg(long, value_name = "MINUTES", default_value_t = 5)]
-    pub window: u64,
+    pub minutes: u64,
 }
 
 #[derive(Debug, Args)]
@@ -213,5 +213,34 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn every_command_has_unique_arguments() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn replay_takes_a_window_to_capture_and_its_length_in_minutes() {
+        let cli = Cli::try_parse_from([
+            "crownos-screenshot",
+            "replay",
+            "--window",
+            "abc",
+            "--minutes",
+            "2",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Replay(replay)) => {
+                assert_eq!(replay.minutes, 2);
+                assert_eq!(
+                    Selection::from(replay.record.target),
+                    Selection::Window("abc".into())
+                );
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 }

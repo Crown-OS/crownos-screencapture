@@ -10,7 +10,7 @@ use crate::config::Settings;
 use crate::record::video::{Crop, VideoSettings};
 use crate::record::{Container, SaveState, ScreenRecording, record_replay};
 
-/// Keeps the last `arguments.window` minutes of the screen in memory until stopped, writing them
+/// Keeps the last `arguments.minutes` minutes of the screen in memory until stopped, writing them
 /// whenever `crownos-screenshot save` asks.
 pub fn run(arguments: ReplayArgs) -> Result<()> {
     std::thread::sleep(Duration::from_millis(arguments.record.delay));
@@ -22,7 +22,7 @@ pub fn run(arguments: ReplayArgs) -> Result<()> {
         return Ok(());
     };
     std::thread::sleep(Duration::from_secs(settings.0.countdown_seconds.into()));
-    let window = Duration::from_secs(arguments.window.max(1) * 60);
+    let window = Duration::from_secs(arguments.minutes.max(1) * 60);
     let recording = ScreenRecording {
         target,
         region,
