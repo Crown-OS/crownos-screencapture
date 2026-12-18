@@ -8,4 +8,4 @@ permissions:
 
 jobs:
   binaries:
-    uses: Crown-OS/crownos/.github/workflows/component.yml@5fdda923c4e4b964f16c212e4f2cf4bccf49bf63
+    uses: Crown-OS/crownos/.github/workflows/component.yml@42c3fec613238a0391fde4eae3876baa3a9d4d26
