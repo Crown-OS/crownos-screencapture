@@ -240,6 +240,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn padded_capture_rows_crop_and_convert_without_copying_padding() -> io::Result<()> {
+        use std::io::Write;
+
+        let mut file = File::from(memfd_create("test-frame", MemfdFlags::CLOEXEC)?);
+        file.write_all(&[
+            3, 2, 1, 0, 6, 5, 4, 0, 90, 91, 92, 93, 9, 8, 7, 0, 12, 11, 10, 0, 94, 95, 96, 97,
+        ])?;
+        let frame = ShmFrame::from_fd(file.into(), 2, 2, 12, PixelFormat::Bgrx)?;
+        let crop = PixelRect {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 2,
+        };
+        let mut rows = frame.rows(crop);
+        assert_eq!(rows.next(), Some([6, 5, 4, 0].as_slice()));
+        assert_eq!(rows.next(), Some([12, 11, 10, 0].as_slice()));
+        assert_eq!(rows.next(), None);
+        assert_eq!(
+            frame.to_rgba(),
+            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn allocated_frames_carry_read_padding() -> io::Result<()> {
         let frame = ShmFrame::allocate(3, 2, PixelFormat::Bgrx)?;
         assert!(frame.has_read_padding());
