@@ -199,6 +199,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_region_with_trailing_comma() {
+        let error = Cli::try_parse_from(["crownos-screenshot", "shot", "--region", "0,0,10,20,"])
+            .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
     fn rejects_conflicting_targets() {
         assert!(
             Cli::try_parse_from(["crownos-screenshot", "shot", "--area", "--window", "x"]).is_err()

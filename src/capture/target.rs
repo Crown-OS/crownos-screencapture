@@ -137,7 +137,7 @@ impl FromStr for Region {
             width: next()?,
             height: next()?,
         };
-        if region.width == 0 || region.height == 0 {
+        if region.width == 0 || region.height == 0 || numbers.next().is_some() {
             return Err(invalid());
         }
         Ok(region)
@@ -167,6 +167,16 @@ mod tests {
     fn rejects_empty_region() {
         assert!("1,2,0,4".parse::<Region>().is_err());
         assert!("1,2,3".parse::<Region>().is_err());
+    }
+
+    #[test]
+    fn rejects_extra_region_fields() {
+        for input in ["10,20,300,400,500", "10,20,300,400,", "10,20,300,400,typo"] {
+            assert!(matches!(
+                input.parse::<Region>(),
+                Err(CaptureError::InvalidRegion(text)) if text == input
+            ));
+        }
     }
 
     #[test]
